@@ -1,48 +1,67 @@
 #![forbid(unsafe_code)]
 use atto_assembly::structured::{self, Function, Instruction::{self,*}};
-use atto_compiler::{ast::{Expr, ExprKind, BinOp, Stmt, Type}, lexer, parser::Parser};
 use std::{env, fs, path::PathBuf, process::Command};
 
-// Prove every intermediate fits i32 before selecting wrapping instructions
-// for this closed subset of Atto's checked i64 arithmetic.
-fn lower(expr: &Expr, code: &mut Vec<Instruction>) -> Option<i32> {
-    match &expr.kind {
-        ExprKind::Int(Some(n)) => {
-            let n = i32::try_from(*n).ok()?;
-            code.push(Const(n));
-            Some(n)
-        }
-        ExprKind::Binary(op,a,b) => {
-            let x = lower(a,code)?;
-            let y = lower(b,code)?;
-            let (opcode, result) = match op {
-                BinOp::Add => (2,x.checked_add(y)?),
-                BinOp::Sub => (3,x.checked_sub(y)?),
-                BinOp::Mul => (4,x.checked_mul(y)?),
-                _ => return None,
+// Closed ASCII grammar for a trusted synchronous, host-free fixture.
+// Limit source length and nesting before recursive descent.
+struct Parser<'a> {
+    rest: &'a str,
+    code: Vec<Instruction>,
+}
+impl Parser<'_> {
+    fn eat(&mut self, token: &str) -> bool {
+        self.rest = self.rest.trim_start();
+        if let Some(tail) = self.rest.strip_prefix(token) {
+            self.rest = tail;
+            true
+        } else { false }
+    }
+
+    fn expression(&mut self, min: u8, depth: u8) -> Option<i32> {
+        if depth > 32 { return None; }
+        let mut lhs = if self.eat("(") {
+            let value = self.expression(0,depth+1)?;
+            if !self.eat(")") { return None; }
+            value
+        } else {
+            let len = self.rest.bytes().take_while(u8::is_ascii_digit).count();
+            let value = self.rest[..len].parse::<i32>().ok()?;
+            self.rest = &self.rest[len..];
+            self.code.push(Const(value));
+            value
+        };
+        loop {
+            self.rest = self.rest.trim_start();
+            let (prec,op) = match self.rest.as_bytes().first() {
+                Some(b'+') => (1,2),
+                Some(b'-') => (1,3),
+                Some(b'*') => (2,4),
+                _ => break,
             };
-            code.push(Binary(opcode));
-            Some(result)
+            if prec < min { break; }
+            self.rest = &self.rest[1..];
+            let rhs = self.expression(prec+1,depth+1)?;
+            lhs = match op {
+                2 => lhs.checked_add(rhs)?,
+                3 => lhs.checked_sub(rhs)?,
+                _ => lhs.checked_mul(rhs)?,
+            };
+            self.code.push(Binary(op));
         }
-        _ => None,
+        Some(lhs)
     }
 }
 
 fn compile(source: &str) -> Option<Vec<u8>> {
-    if source.len() > 1024 { return None; }
-    let tokens = lexer::lex(source).ok()?;
-    if tokens.len() > 128 { return None; }
-    let program = Parser::new(tokens).parse_program().ok()?;
-    let [f] = program.funcs.as_slice() else { return None };
-    if !program.classes.is_empty() || !program.contracts.is_empty() || !program.actors.is_empty()
-        || !program.enums.is_empty() || program.actor_interface.is_some()
-        || f.name != "main" || f.ret != Type::Int || !f.params.is_empty()
-        || f.is_suspending || f.is_generator || f.declared_effects.is_some() { return None; }
-    let [Stmt::Return(Some(expr),_)] = f.body.as_slice() else { return None };
-    let mut instructions = vec![Const(0)];
-    lower(expr,&mut instructions)?;
-    instructions.extend([Store,Const(0),Load]);
-    structured::encode(&[Function { parameters:0, locals:0, instructions }]).ok()
+    if source.len() > 1024 || !source.is_ascii() { return None; }
+    let mut p = Parser { rest:source, code:vec![Const(0)] };
+    for token in ["pub ", "fnc ", "main", "(", ")", ":", "int", "{", "return "] {
+        if !p.eat(token) { return None; }
+    }
+    p.expression(0,0)?;
+    if !p.eat(";") || !p.eat("}") || !p.rest.trim().is_empty() { return None; }
+    p.code.extend([Store,Const(0),Load]);
+    structured::encode(&[Function {parameters:0,locals:0,instructions:p.code}]).ok()
 }
 
 fn main() {
@@ -51,6 +70,8 @@ fn main() {
     for bad in ["2147483647 + 1", "7 / 0", "unknown", "true"] {
         assert!(compile(&format!("pub fnc main(): int {{ return {bad}; }}")).is_none());
     }
+    assert!(compile("pub fnc main(): int { return 42; } trailing").is_none());
+    assert!(compile("pub fnc main(): int { return 2147483647 + 1 - 1; }").is_none());
     let b = compile(include_str!("program.atto")).expect("unsupported Atto subset");
     assert_eq!(structured::encode(&structured::decode(&b).unwrap()).unwrap(),b);
     let obj = atto_assembly_cranelift::compile_with_limit(&b,64).unwrap();

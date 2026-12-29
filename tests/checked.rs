@@ -2,10 +2,13 @@ use std::{fs,process::Command};
 use atto_assembly::{encode_version, Op};
 
 fn native(bytes: &[u8], status: u32, result: i32) {
+    limited(bytes, status, result, 256);
+}
+fn limited(bytes:&[u8], status:u32, result:i32, limit:u32) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::write(root.join("module.o"),atto_assembly_cranelift::compile(bytes).unwrap()).unwrap();
-    fs::write(root.join("module.ll"),atto_assembly_llvm::lower_binary(bytes).unwrap()).unwrap();
+    fs::write(root.join("module.o"),atto_assembly_cranelift::compile_with_limit(bytes,limit).unwrap()).unwrap();
+    fs::write(root.join("module.ll"),atto_assembly_llvm::lower_binary_with_limit(bytes,limit).unwrap()).unwrap();
     let expected = if status == 0 { result as u32 } else { 0xdeadbeef };
     fs::write(root.join("main.c"),format!(r#"
 #include <stdint.h>
@@ -95,5 +98,24 @@ fn memory_and_control() {
     }
     for bad in [&[0x20,0,255][..], &[0x22,0,255], &[0x25,255], &[0x30,255], &[0x26,33,0x25,255]] {
         let mut b=entry(); b.extend_from_slice(bad); reject(&b);
+    }
+}
+
+#[test]
+fn restricted_prefix() {
+    for limit in [4u32, 63, 128, 255, 256] {
+        for addr in [limit-4, limit-3, u32::MAX] {
+            let mut b = entry();
+            push(&mut b,addr as i32);
+            push(&mut b,42);
+            b.push(0x31);
+            push(&mut b,addr as i32);
+            b.extend([0x30,255]);
+            limited(&b, if addr==limit-4 {0} else {3}, 42, limit);
+            let mut load=entry();
+            push(&mut load,addr as i32);
+            load.extend([0x30,255]);
+            limited(&load, if addr==limit-4 {0} else {3}, 0, limit);
+        }
     }
 }

@@ -28,7 +28,7 @@ fn reject_fixtures(){
  for line in include_str!("../fixtures/v0.tsv").lines().skip(1) {
   let f:Vec<_>=line.split('\t').collect();
   let bytes:Vec<u8>=(0..f[1].len()).step_by(2).map(|i|u8::from_str_radix(&f[1][i..i+2],16).unwrap()).collect();
-  let accept=f[2]=="accept";
+  let accept=match f[2] {"accept"=>true,"reject"=>false,_=>panic!("bad fixture")};
   assert_eq!(atto_assembly_validator::validate(&bytes).is_ok(),accept,"{}",f[0]);
   assert_eq!(atto_assembly_cranelift::compile(&bytes).is_ok(),accept,"{}",f[0]);
   assert_eq!(atto_assembly_llvm::lower_binary(&bytes).is_ok(),accept,"{}",f[0]);
@@ -37,9 +37,9 @@ fn reject_fixtures(){
 
 #[test]
 fn version_gates(){
- for op in 2..=7 { for version in [0,1,2,255] {
+ for op in 2..=7 { for version in [0,1,2,3,4,255] {
  let bytes=binary(version,op,40,2);
- let ok=version==1 || (version==0 && op==2);
+ let ok=version==2 || version==1 || (version==0 && op==2);
  assert_eq!(atto_assembly_validator::validate(&bytes).is_ok(),ok);
  assert_eq!(atto_assembly_cranelift::compile(&bytes).is_ok(),ok);
  assert_eq!(atto_assembly_llvm::lower_binary(&bytes).is_ok(),ok);

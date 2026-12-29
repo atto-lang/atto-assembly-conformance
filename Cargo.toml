@@ -1,0 +1,10 @@
+[package]
+name = "atto-assembly-conformance"
+version = "0.0.1"
+edition = "2021"
+[dev-dependencies]
+atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "6bef301d73481b847a415c1463f2b4c7479da9f3" }
+atto-assembly-llvm = { git = "https://github.com/atto-lang/atto-assembly-aot.llvm", rev = "5e17fde5d595a204da6f5e5ec4dd0bcf90d9b68d" }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "3d2d8709fd409a743e117ef28b53eb6ff7bebb7a" }
+atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "2cedcde0e9d383dfa52f9aecae7b6f78d4b4bf3f" }
+tempfile = "3"

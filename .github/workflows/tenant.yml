@@ -1,0 +1,13 @@
+name: Trusted two-domain AOT pilot
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  tenant:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo run --manifest-path pilot/Cargo.toml

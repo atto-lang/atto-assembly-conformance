@@ -1,0 +1,14 @@
+[package]
+name = "atab-tenant-pilot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tenant-vm = { git = "https://github.com/volucro/tenant-vm.rs", rev = "f2d40c0ca27b00269b20c367b567c844c5c67ec8" }
+vm-policy = { git = "https://github.com/volucro/tenant-vm.rs", rev = "f2d40c0ca27b00269b20c367b567c844c5c67ec8" }
+
+[build-dependencies]
+atto_compiler = { package = "atto-compiler-browser", git = "https://github.com/atto-lang/atto-source.rs", rev = "5428eae679dc4732df1b4ae7d56b8f83bdde9804" }
+atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "178e4e7ad0be30d6d1ed4d9a3816a82ebd3d0c76" }
+atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "263a726eadc010e1e2743644f8a4b840c53f43e3" }

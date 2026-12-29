@@ -1,9 +1,9 @@
-name: Trusted two-domain AOT pilot
-on: [pull_request, push]
+name: Atto source to native AOT
+on: [pull_request]
 permissions:
   contents: read
 jobs:
-  tenant:
+  source:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

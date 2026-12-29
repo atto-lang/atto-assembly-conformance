@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[dependencies]
-tenant-vm = { git = "https://github.com/volucro/tenant-vm.rs", rev = "f2d40c0ca27b00269b20c367b567c844c5c67ec8" }
-vm-policy = { git = "https://github.com/volucro/tenant-vm.rs", rev = "f2d40c0ca27b00269b20c367b567c844c5c67ec8" }
-
 [build-dependencies]
 atto_compiler = { package = "atto-compiler-browser", git = "https://github.com/atto-lang/atto-source.rs", rev = "5428eae679dc4732df1b4ae7d56b8f83bdde9804" }
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "b50919efb310ba3138e4cac294b3ffa6f3aba832" }

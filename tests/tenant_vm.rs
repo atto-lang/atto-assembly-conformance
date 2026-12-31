@@ -109,3 +109,88 @@ fn v4_loops_and_actors_run_in_the_tenant_vm() {
     let spin = v4(8, &[LOOP, ZERO, BREAK_IF, END, ZERO]);
     run(&[&leaf, &child, &fan_out, &sum, &driver, &peek, &poke, &spin], "tenant_vm_v4_host.cpp");
 }
+
+/// One v5 function with two i32 locals and the host effect. Mode 0 lets turns of one actor overlap.
+fn v5(log2: u8, mode: u8, body: &[&[u8]]) -> Vec<u8> {
+    let mut b = vec![b'A', b'T', b'A', b'B', 5, log2, mode, 1, 0, 2, 1, 1, 1, 1];
+    for part in body { b.extend_from_slice(part); }
+    b.push(255);
+    b
+}
+const INPUT: &[u8] = &[0x43];
+const ALOAD: &[u8] = &[0x50];
+const ASTORE: &[u8] = &[0x51];
+const AADD: &[u8] = &[0x52, 0];
+const SWAP: &[u8] = &[0x52, 4];
+const CAS: &[u8] = &[0x53];
+const DIV: &[u8] = &[8];
+const GE: &[u8] = &[25];
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v5_turns_of_one_actor_overlap_safely() {
+    let one = int(1);
+    let (eight, twelve) = (int(8), int(12));
+    let arrive = [ZERO, &one, AADD, &set(1)].concat();
+    let until = |n: i32| [LOOP, ZERO, ALOAD, &int(n), GE, BREAK_IF, END].concat();
+    // Four turns wait for each other, then each replies with its own input.
+    let meet = [&arrive[..], &until(4), INPUT].concat();
+    // Input n adds n three ways: atomic add, compare-exchange, and a plain add under a lock.
+    // Input 0 reads the sum of the three.
+    let count = [
+        INPUT, &set(0),
+        INPUT, ZERO, EQ, IF,
+            ZERO, ALOAD, FOUR, ALOAD, ADD, &twelve, LOAD, ADD, &set(1),
+        ELSE,
+            LOOP,
+                &get(0), ZERO, EQ, BREAK_IF,
+                ZERO, &one, AADD, &set(1),
+                LOOP,
+                    FOUR, ALOAD, &set(1),
+                    FOUR, &get(1), &get(1), &one, ADD, CAS, &get(1), EQ, BREAK_IF,
+                END,
+                LOOP, &eight, &one, SWAP, ZERO, EQ, BREAK_IF, END,
+                &twelve, &twelve, LOAD, &one, ADD, STORE,
+                &eight, ZERO, ASTORE,
+                &get(0), &one, SUB, &set(0),
+            END,
+            ZERO, &set(1),
+        END, &get(1),
+    ].concat();
+    // One turn keeps changing an offset between legal and wild while others read through it.
+    let race = [
+        &int(20000)[..], &set(0),
+        LOOP,
+            &get(0), ZERO, EQ, BREAK_IF,
+            INPUT, ZERO, EQ, IF,
+                ZERO, &int(-16), STORE, ZERO, FOUR, STORE,
+            ELSE,
+                ZERO, LOAD, LOAD, &set(1),
+            END,
+            &get(0), &one, SUB, &set(0),
+        END, ZERO,
+    ].concat();
+    // Parallel turns fight over actor slot 0.
+    let leaf = [INPUT].concat();
+    let slots = [
+        INPUT, &set(0),
+        LOOP,
+            &get(0), ZERO, EQ, BREAK_IF,
+            ZERO, &spawn(4), ZERO, &one, SEND, ADD, ZERO, STOP, ADD, &set(1),
+            &get(0), &one, SUB, &set(0),
+        END, ZERO,
+    ].concat();
+    // Input 0 waits for a second turn and replies 5. Input 1 is that turn, and traps.
+    let trap = [
+        &arrive[..], INPUT, ZERO, EQ, IF, &until(2), &int(5), &set(0),
+        ELSE, &one, ZERO, DIV, &set(0), END, &get(0),
+    ].concat();
+    let at_input = |tail: &[&[u8]]| v5(12, 0, &[&[INPUT][..], tail].concat());
+    let programs = [
+        v5(8, 0, &[&meet]), v5(8, 1, &[&meet]), v5(8, 0, &[&count]), v5(8, 0, &[&race]),
+        v5(8, 0, &[&leaf]), v5(8, 0, &[&slots]), v5(8, 0, &[&trap]),
+        at_input(&[ALOAD]), at_input(&[&one, ASTORE, ZERO]), at_input(&[&one, AADD]), at_input(&[ZERO, ZERO, CAS]),
+    ];
+    let programs: Vec<&[u8]> = programs.iter().map(|p| &p[..]).collect();
+    run(&programs, "tenant_vm_v5_host.cpp");
+}

@@ -1,34 +1,10 @@
 // Two tenants in one process, each running AttoAssembly compiled by the Cranelift backend inside
 // the real TenantVm runtime from atto-source.llvm. The attacker's actors run in parallel and try
 // every offset that could reach a sibling, the victim or the host.
-#include "oreslang/runtime/TenantVm.hpp"
+#include "tenant_vm_support.hpp"
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <thread>
-#include <vector>
-using namespace oreslang::runtime::vm;
-extern "C" const OresVmGuestModule ores_vm_guest_module;
 enum : std::uint32_t { kCounter, kPeek, kPoke };
-
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); std::fflush(stdout); std::_Exit(1); } } while (0)
-
-static std::vector<std::uint8_t> word(std::uint32_t v) {
-    std::vector<std::uint8_t> b(4); std::memcpy(b.data(), &v, 4); return b;
-}
-static TurnResult call(TenantVmHost& host, const VmActor& actor, std::uint32_t v) { return host.call(actor, word(v)).get(); }
-static std::uint32_t reply(const TurnResult& r) {
-    CHECK(r.status == Status::Ok); CHECK(r.payload.size() == 4);
-    std::uint32_t v; std::memcpy(&v, r.payload.data(), 4); return v;
-}
-static VmHandle open(TenantVmHost& host, const char* id) {
-    VmSpec spec; spec.tenant_id = id; spec.module = &ores_vm_guest_module;
-    auto opened = host.open(spec); CHECK(opened.status == Status::Ok); return opened.handle;
-}
-static VmActor spawn(TenantVmHost& host, const VmHandle& vm, std::uint32_t kind) {
-    auto s = host.spawn_actor(vm, kind); CHECK(s.status == Status::Ok); return s.actor;
-}
 
 int main() {
     TenantVmHost host;

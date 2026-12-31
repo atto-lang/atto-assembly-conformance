@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 using namespace oreslang::runtime::vm;
+// Defined by the guest object. A host that loads a library instead never refers to it.
 extern "C" const OresVmGuestModule ores_vm_guest_module;
 
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); std::fflush(stdout); std::_Exit(1); } } while (0)
@@ -18,10 +19,12 @@ static inline std::uint32_t reply(const TurnResult& r) {
     CHECK(r.status == Status::Ok); CHECK(r.payload.size() == 4);
     std::uint32_t v; std::memcpy(&v, r.payload.data(), 4); return v;
 }
+#ifndef ATTO_NO_LINKED_GUEST
 static inline VmHandle open(TenantVmHost& host, const char* id, VmLimits limits = {}) {
     VmSpec spec; spec.tenant_id = id; spec.module = &ores_vm_guest_module; spec.limits = limits;
     auto opened = host.open(spec); CHECK(opened.status == Status::Ok); return opened.handle;
 }
+#endif
 static inline VmActor spawn(TenantVmHost& host, const VmHandle& vm, std::uint32_t kind) {
     auto s = host.spawn_actor(vm, kind); CHECK(s.status == Status::Ok); return s.actor;
 }

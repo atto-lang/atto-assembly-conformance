@@ -58,7 +58,9 @@ int main() {
     });
     const VmActor race = spawn(host, vm, kRace);
     int caught = 0, finished = 0;
-    for (int round = 0; round < 150; ++round) {
+    // How often turns really collide depends on the machine, so go on until some do.
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (int round = 0; round < 150 || (caught == 0 && std::chrono::steady_clock::now() < give_up); ++round) {
         auto writer = host.call(race, word(0));
         std::vector<std::future<TurnResult>> readers;
         for (int i = 0; i < 3; ++i) readers.push_back(host.call(race, word(1)));

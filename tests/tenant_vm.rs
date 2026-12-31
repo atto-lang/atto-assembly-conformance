@@ -194,3 +194,31 @@ fn v5_turns_of_one_actor_overlap_safely() {
     let programs: Vec<&[u8]> = programs.iter().map(|p| &p[..]).collect();
     run(&programs, "tenant_vm_v5_host.cpp");
 }
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn a_library_runs_only_under_the_key_of_its_programs() {
+    use atto_assembly_cranelift::{compile_tenant_module, tenant_artifact_key};
+    let hex = |key: [u8; 32]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mine = v5(8, 0, &[INPUT, &int(1), ADD]);
+    let other = v5(8, 0, &[INPUT, &int(2), ADD]);
+    let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = tempfile::tempdir().unwrap();
+    let (object, library, host) = (dir.path().join("guest.o"), dir.path().join("guest.so"), dir.path().join("host"));
+    fs::write(&object, compile_tenant_module(&[&mine]).unwrap()).unwrap();
+    assert!(Command::new("cc").arg("-shared").arg(&object).arg("-o").arg(&library).status().unwrap().success());
+    let built = Command::new("c++")
+        .args(["-std=c++17", "-O2", "-UNDEBUG", "-pthread", "-I"]).arg(&runtime)
+        .arg(tests.join("tenant_vm_key_host.cpp"))
+        .args(["TenantVm.cpp", "TenantVmGuestLoader.cpp"].map(|f| runtime.join("oreslang/runtime").join(f)))
+        .arg("-ldl").arg("-o").arg(&host)
+        .status().unwrap();
+    assert!(built.success());
+    let run = Command::new(&host).arg(&library)
+        .args([&mine, &other].map(|p| hex(tenant_artifact_key(&[p]).unwrap())))
+        .output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout);
+    println!("{text}");
+    assert!(run.status.success() && text.starts_with("PASS"), "{} {text}", run.status);
+}

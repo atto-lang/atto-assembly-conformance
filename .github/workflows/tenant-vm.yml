@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: atto-lang/atto-source.llvm
-          ref: b5f7adb2d2e394cc9761e62b113a2b99ae875f63
+          ref: 3a003a25e84d1024cf150b295b5ec3a079e264bc
           path: runtime
           sparse-checkout: src/main/cpp/oreslang/runtime
           persist-credentials: false

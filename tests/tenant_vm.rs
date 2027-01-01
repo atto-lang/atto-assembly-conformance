@@ -12,12 +12,22 @@ const FOUR: &[u8] = &[1, 4, 0, 0, 0];
 const LOAD: &[u8] = &[0x30];
 const STORE: &[u8] = &[0x31];
 
-/// Compile the programs as one guest module, link them with the runtime and a host, and run it.
+/// The programs as one guest module from each backend.
+fn objects(programs: &[&[u8]]) -> [(&'static str, Vec<u8>); 2] {
+    [("cranelift", atto_assembly_cranelift::compile_tenant_module(programs).unwrap()),
+     ("llvm", clang().compile_tenant_module(programs).unwrap())]
+}
+fn clang() -> atto_assembly_llvm::Clang { atto_assembly_llvm::Clang::new("clang").unwrap() }
+
+/// Compile the programs with each backend, link each module with the runtime and a host, and run it.
 fn run(programs: &[&[u8]], source: &str) {
+    for (backend, guest) in objects(programs) { run_guest(backend, &guest, source); }
+}
+fn run_guest(backend: &str, guest: &[u8], source: &str) {
     let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("guest.o"), atto_assembly_cranelift::compile_tenant_module(programs).unwrap()).unwrap();
+    fs::write(dir.path().join("guest.o"), guest).unwrap();
     let host = dir.path().join("host");
     let built = Command::new("c++")
         .args(["-std=c++17", "-O2", "-UNDEBUG", "-pthread", "-I"]).arg(&runtime)
@@ -27,8 +37,8 @@ fn run(programs: &[&[u8]], source: &str) {
     assert!(built.success());
     let run = Command::new(&host).output().unwrap();
     let text = String::from_utf8_lossy(&run.stdout);
-    println!("{text}");
-    assert!(run.status.success() && text.starts_with("PASS"), "{} {text}", run.status);
+    println!("{backend}: {text}");
+    assert!(run.status.success() && text.starts_with("PASS"), "{backend}: {} {text}", run.status);
 }
 
 #[test]
@@ -198,15 +208,25 @@ fn v5_turns_of_one_actor_overlap_safely() {
 #[test]
 #[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
 fn a_library_runs_only_under_the_key_of_its_programs() {
-    use atto_assembly_cranelift::{compile_tenant_module, tenant_artifact_key};
-    let hex = |key: [u8; 32]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mine = v5(8, 0, &[INPUT, &int(1), ADD]);
     let other = v5(8, 0, &[INPUT, &int(2), ADD]);
+    let clang = clang();
+    let cranelift = |p: &[u8]| atto_assembly_cranelift::tenant_artifact_key(&[p]).unwrap();
+    let llvm = |p: &[u8]| clang.tenant_artifact_key(&[p]);
+    assert_ne!(cranelift(&mine), llvm(&mine), "each compiler has its own keys");
+    let [(_, by_cranelift), (_, by_llvm)] = objects(&[&mine]);
+    run_loaded("cranelift", &by_cranelift, [cranelift(&mine), cranelift(&other)]);
+    run_loaded("llvm", &by_llvm, [llvm(&mine), llvm(&other)]);
+}
+
+/// Load the guest as a library, first under the wrong key and then under its own.
+fn run_loaded(backend: &str, guest: &[u8], keys: [[u8; 32]; 2]) {
+    let hex = |key: [u8; 32]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = tempfile::tempdir().unwrap();
     let (object, library, host) = (dir.path().join("guest.o"), dir.path().join("guest.so"), dir.path().join("host"));
-    fs::write(&object, compile_tenant_module(&[&mine]).unwrap()).unwrap();
+    fs::write(&object, guest).unwrap();
     assert!(Command::new("cc").arg("-shared").arg(&object).arg("-o").arg(&library).status().unwrap().success());
     let built = Command::new("c++")
         .args(["-std=c++17", "-O2", "-UNDEBUG", "-pthread", "-I"]).arg(&runtime)
@@ -215,10 +235,8 @@ fn a_library_runs_only_under_the_key_of_its_programs() {
         .arg("-ldl").arg("-o").arg(&host)
         .status().unwrap();
     assert!(built.success());
-    let run = Command::new(&host).arg(&library)
-        .args([&mine, &other].map(|p| hex(tenant_artifact_key(&[p]).unwrap())))
-        .output().unwrap();
+    let run = Command::new(&host).arg(&library).args(keys.map(hex)).output().unwrap();
     let text = String::from_utf8_lossy(&run.stdout);
-    println!("{text}");
-    assert!(run.status.success() && text.starts_with("PASS"), "{} {text}", run.status);
+    println!("{backend}: {text}");
+    assert!(run.status.success() && text.starts_with("PASS"), "{backend}: {} {text}", run.status);
 }

@@ -1,5 +1,5 @@
 //! Runs AttoAssembly in the TenantVm runtime. Set ATTO_LLVM_SOURCE to an atto-source.llvm checkout.
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command, sync::OnceLock};
 
 fn program(body: &[&[u8]]) -> Vec<u8> {
     let mut b = b"ATAB\x03\x01\0\0\x01\0".to_vec();
@@ -28,6 +28,18 @@ fn run_guest(backend: &str, guest: &[u8], source: &str) {
     println!("{backend}: {text}");
     assert!(text.starts_with("PASS"), "{backend}: {text}");
 }
+/// The runtime, compiled once for all tests of this process. It is by far the slowest part of a host.
+fn runtime_object() -> PathBuf {
+    static BUILT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
+        let dir = tempfile::tempdir().unwrap();
+        let built = Command::new("c++").args(["-std=c++17", "-O2", "-UNDEBUG", "-pthread", "-c", "-I"]).arg(&runtime)
+            .arg(runtime.join("oreslang/runtime/TenantVm.cpp")).arg("-o").arg(dir.path().join("runtime.o")).status().unwrap();
+        assert!(built.success());
+        dir
+    }).path().join("runtime.o")
+}
 /// What a host linked with this guest prints. The host must succeed.
 fn host_output(guest: &[u8], source: &str, args: &[String]) -> String {
     let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
@@ -37,7 +49,7 @@ fn host_output(guest: &[u8], source: &str, args: &[String]) -> String {
     let host = dir.path().join("host");
     let built = Command::new("c++")
         .args(["-std=c++17", "-O2", "-UNDEBUG", "-pthread", "-I"]).arg(&runtime)
-        .arg(tests.join(source)).arg(runtime.join("oreslang/runtime/TenantVm.cpp"))
+        .arg(tests.join(source)).arg(runtime_object())
         .arg(dir.path().join("guest.o")).arg("-o").arg(&host)
         .status().unwrap();
     assert!(built.success());
@@ -309,4 +321,166 @@ fn v6_actors_can_name_only_themselves() {
     // A slot past the table, taken from the input.
     let wild = v6(&[INPUT, ME, ZERO]);
     run(&[&countdown, &quits, &wild], "tenant_vm_v6_host.cpp");
+}
+
+const I32: u8 = 1;
+const I64: u8 = 2;
+/// One v7 function with the actor effect. It has 256 bytes of memory.
+fn v7(mode: u8, message: u8, kept: u16, locals: &[u8], result: u8, body: &[&[u8]]) -> Vec<u8> {
+    let mut b = b"ATAB\x07\x08".to_vec();
+    b.extend([mode, message]);
+    b.extend(kept.to_le_bytes());
+    b.extend([1, 0, locals.len() as u8]);
+    b.extend(locals);
+    b.extend([result, 1]);
+    b.extend(body.concat());
+    b.push(255);
+    b
+}
+fn long(n: i64) -> Vec<u8> { [&[0x60][..], &n.to_le_bytes()].concat() }
+const LOAD64: &[u8] = &[0x74];
+const STORE64: &[u8] = &[0x75];
+const EXTEND: &[u8] = &[0x72];
+const NARROW: &[u8] = &[0x73];
+const FAIL: &[u8] = &[0x7f];
+
+#[path = "support/random_actors.rs"]
+mod random_actors;
+
+/// Runs each program as one actor over all inputs, with each backend, and compares the replies.
+fn compare(programs: &[Vec<u8>], widths: &str, inputs: &[i64], expected: &str) {
+    let bytes: Vec<&[u8]> = programs.iter().map(|b| &b[..]).collect();
+    let args: Vec<String> = std::iter::once(widths.to_string()).chain(inputs.iter().map(|i| i.to_string())).collect();
+    for (backend, guest) in objects(&bytes) {
+        let out = host_output(&guest, "tenant_vm_actors_host.cpp", &args);
+        for (n, (got, want)) in out.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(got, want, "{backend}, input {}: {:x?}", inputs[n % inputs.len()], programs[n / inputs.len()]);
+        }
+        assert_eq!(out.lines().count(), expected.lines().count());
+    }
+}
+fn line(kind: usize, bytes: usize, reply: Result<i64, i32>) -> String {
+    match reply { Ok(v) => format!("{kind} ok{bytes} {v}\n"), Err(code) => format!("{kind} trap {code}\n") }
+}
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v7_arithmetic_is_exact_or_traps() {
+    let edges = [0, 1, -1, 2, -2, 3, 62, 63, 64, i32::MAX.into(), i32::MIN.into(), 1 << 31, i32::MIN as i64 - 1, i64::MIN, i64::MIN + 1, i64::MAX];
+    // The message names two of them. The table is built in memory, so that no compiler knows the operands.
+    let table: Vec<u8> = (0..).zip(edges).flat_map(|(i, n)| [int(i * 8), long(n), STORE64.to_vec()].concat()).collect();
+    let (sixteen, eight) = (int(16), int(8));
+    let x = [INPUT, &sixteen, &[9], &eight, &[4], LOAD64].concat();
+    let y = [INPUT, &sixteen, &[11], &eight, &[4], LOAD64].concat();
+    let with = |result, tail: &[&[u8]]| v7(1, I32, 0, &[], result, &[&table[..], &tail.concat()]);
+    let (mut programs, mut expected) = (Vec::new(), String::new());
+    let inputs: Vec<i64> = (0..256).collect();
+    let mut add = |program, bytes, reply: &dyn Fn(i64, i64) -> Result<i64, i32>| {
+        for i in &inputs { expected += &line(programs.len(), bytes, reply(edges[*i as usize / 16], edges[*i as usize % 16])); }
+        programs.push(program);
+    };
+    for op in 0x61..=0x71 {
+        let compares = op >= 0x6c;
+        add(with(if compares { I32 } else { I64 }, &[&x, &y, &[op]]), if compares { 4 } else { 8 }, &|x, y| random_actors::binary64(op, x, y));
+    }
+    add(with(I32, &[&x, NARROW]), 4, &|x, _| i32::try_from(x).map(i64::from).map_err(|_| -2));
+    add(with(I64, &[&x, NARROW, EXTEND]), 8, &|x, _| i32::try_from(x).map(i64::from).map_err(|_| -2));
+    compare(&programs, &"4".repeat(programs.len()), &inputs, &expected);
+    println!("PASS: {} operations on {} pairs each", programs.len(), inputs.len());
+}
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v7_wide_accesses_stay_inside() {
+    let offsets = [0, 1, 247, 248, 249, 252, 255, 256, 257, 1 << 20, i32::MAX as i64, i32::MIN as i64, -1, -8];
+    let peek = v7(1, I32, 256, &[], I64, &[INPUT, LOAD64]);
+    let poke = v7(1, I32, 256, &[], I64, &[INPUT, &long(-1), STORE64, &int(240), LOAD64]);
+    let bounds = |at: i64, v| if (0..=248).contains(&at) { Ok(v) } else { Err(-3) };
+    let expected: String = offsets.map(|at| line(0, 8, bounds(at, 0))).into_iter()
+        // The last seven bytes of the word at 240 change first, and then the store at 248 does not touch it.
+        .chain(offsets.map(|at| line(1, 8, bounds(at, if at >= 247 { -1 << 56 } else { 0 })))).collect();
+    compare(&[peek, poke], "44", &offsets, &expected);
+}
+
+/// Random typed programs full of calls, traps and kept state. The expected replies come from an evaluator
+/// that gives every call its own locals, and keeps the state only if the turn replied.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v7_actors_mean_what_the_evaluator_says() {
+    let inputs = [0, 1, -1, 7, i32::MIN.into(), 12345, i32::MAX.into(), 1, 64, 0, 3, 1000, -5, 2, 0, 77, i32::MAX.into(), -64, 9, 1, 500, 0, -2, 31];
+    let (mut traps, mut changed, mut undone) = (0, 0, 0);
+    for seed in 1..=4 {
+        let programs = random_actors::programs(seed, 64);
+        let mut expected = String::new();
+        for (kind, p) in programs.iter().enumerate() {
+            let mut state = Vec::new();
+            for input in inputs {
+                let (reply, wrote) = p.turn(input, &mut state);
+                traps += usize::from(reply.is_err());
+                changed += usize::from(reply.is_ok() && wrote);
+                undone += usize::from(reply.is_err() && wrote);
+                expected += &line(kind, p.reply().bytes(), reply);
+            }
+        }
+        let widths: String = programs.iter().map(|p| p.message.bytes().to_string()).collect();
+        compare(&programs.iter().map(|p| p.encode()).collect::<Vec<_>>(), &widths, &inputs, &expected);
+    }
+    let text = format!("256 programs, {traps} trapped turns, {changed} that changed the state, and {undone} whose changes were undone");
+    // Without these the comparison would prove little.
+    assert!((600..3000).contains(&traps) && changed > 300 && undone > 100, "{text}");
+    println!("PASS: {text}");
+}
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v7_failed_turns_leave_no_trace() {
+    const ME: &[u8] = &[0x44];
+    let (slot, own) = (int(3), int(5));
+    let add = |n: i32| [ZERO, ZERO, LOAD, &int(n), ADD, STORE].concat();
+    let leaf = v7(1, I64, 8, &[], I64, &[ZERO, ZERO, LOAD64, INPUT, &[0x61], STORE64, ZERO, LOAD64]);
+    // In the order of the commands in the host.
+    let commands: [(i32, Vec<u8>); 11] = [
+        (0, [&slot[..], &spawn(0), &set(0)].concat()),
+        (1, [&slot[..], &spawn(0), &set(0), &slot, &long(5), SEND, &set(0), FAIL].concat()),
+        (2, [&slot[..], &long(7), SEND, &set(0)].concat()),
+        (3, [&slot[..], STOP, &set(0), FAIL].concat()),
+        (4, [&slot[..], STOP, &set(0)].concat()),
+        (5, [&add(1)[..], ZERO, LOAD, &set(0)].concat()),
+        (6, [&add(100)[..], FAIL].concat()),
+        (7, [&own[..], ME, &own, &int(5), SEND, &set(0)].concat()),
+        (8, [&own[..], ME, &own, &int(5), SEND, &set(0), FAIL].concat()),
+        (9, [&add(100)[..], LOOP, ZERO, BREAK_IF, END].concat()),
+        (77, [&add(1000)[..], &slot, &spawn(0), &set(0)].concat()),
+    ];
+    let chosen: Vec<u8> = commands.iter().flat_map(|(n, body)| [INPUT, &int(*n), EQ, IF, body, ELSE, END].concat()).collect();
+    let driver = v7(1, I32, 8, &[I32], I32, &[&chosen, &get(0)]);
+    // Fails unless its four words agree. Then gives each of them the message, and replies with the old one.
+    let word = |n: i32| [&int(n * 8)[..], LOAD64].concat();
+    let agree: Vec<u8> = (1..4).flat_map(|n| [&word(0)[..], &word(n), &[0x6d], IF, FAIL, ELSE, END].concat()).collect();
+    let fill: Vec<u8> = (0..4).flat_map(|n| [&int(n * 8)[..], INPUT, STORE64].concat()).collect();
+    let torn = v7(1, I64, 32, &[I64], I64, &[&agree, &word(0), &set(0), &fill, &get(0)]);
+    let parallel = v7(0, I32, 0, &[I32], I32, &[INPUT, &spawn(0), &set(0), INPUT, IF, FAIL, ELSE, END, &get(0)]);
+    // Sends to the slot that the message names, which is empty, and replies with the number of its turns before.
+    let sender = v7(1, I64, 8, &[I64], I64, &[
+        INPUT, NARROW, INPUT, SEND, EXTEND, ZERO, LOAD64, &[0x61], &set(0), ZERO, &get(0), &long(1), &[0x61], STORE64, &get(0),
+    ]);
+    let programs: [&[u8]; 5] = [&leaf, &driver, &torn, &parallel, &sender];
+
+    let check = |backend: &str, guest: &[u8], mode: &str| {
+        let text = host_output(guest, "tenant_vm_v7_host.cpp", &[mode.to_string()]);
+        println!("{backend}, {mode}: {text}");
+        assert!(text.starts_with("PASS"), "{backend}, {mode}: {text}");
+    };
+    for (backend, guest) in objects(&programs) { check(backend, &guest, "plain"); }
+    for (mode, overwrite) in [("fault", false), ("unsafe", true)] {
+        check("cranelift", &atto_assembly_cranelift::compile_with_commit_fault(&programs, 77, overwrite).unwrap(), mode);
+        check("llvm", &clang().compile_with_commit_fault(&programs, 77, overwrite).unwrap(), mode);
+    }
+    // A module that was built to fail never carries the key of a real one.
+    let broken = atto_assembly_cranelift::compile_with_commit_fault(&programs, 77, false).unwrap();
+    let key = atto_assembly_cranelift::tenant_artifact_key(&programs).unwrap();
+    assert!(!broken.windows(32).any(|w| w == key));
+    let broken = clang().compile_with_commit_fault(&programs, 77, false).unwrap();
+    let key = clang().tenant_artifact_key(&programs);
+    assert!(!broken.windows(32).any(|w| w == key));
 }

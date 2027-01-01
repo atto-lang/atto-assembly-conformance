@@ -360,7 +360,7 @@ fn compare(programs: &[Vec<u8>], widths: &str, inputs: &[i64], expected: &str) {
     }
 }
 fn line(kind: usize, bytes: usize, reply: Result<i64, i32>) -> String {
-    match reply { Ok(v) => format!("{kind} ok{bytes} {v}\n"), Err(code) => format!("{kind} trap {code}\n") }
+    match reply { Ok(v) => format!("{kind} ok{bytes} {v}\n"), Err(_) => format!("{kind} restarted\n") }
 }
 
 #[test]

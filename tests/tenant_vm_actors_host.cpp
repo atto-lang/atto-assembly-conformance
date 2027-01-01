@@ -6,7 +6,10 @@ int main(int argc, char** argv) {
     TenantVmHost host;
     for (std::uint32_t kind = 0; kind < ores_vm_guest_module.kind_count; ++kind) {
         // A tenant per program keeps one program's fate from touching the next.
-        const VmHandle vm = open(host, ("t" + std::to_string(kind)).c_str());
+        VmLimits limits;
+        limits.restart_budget = 1000000;
+        limits.restart_backoff_ms = 0;
+        const VmHandle vm = open(host, ("t" + std::to_string(kind)).c_str(), limits);
         const VmActor actor = spawn(host, vm, kind);
         const std::size_t bytes = static_cast<std::size_t>(argv[1][kind] - '0');
         for (int i = 2; i < argc; ++i) {
@@ -14,8 +17,9 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> message(bytes);
             std::memcpy(message.data(), &input, bytes);
             const auto r = host.call(actor, message).get();
-            if (r.status == Status::GuestError) {
-                std::printf("%u trap %lld\n", kind, static_cast<long long>(r.guest_code));
+            if (r.status == Status::ActorRestarted) {
+                CHECK(r.failure == FailReason::Trap);
+                std::printf("%u restarted\n", kind);
                 continue;
             }
             CHECK(r.status == Status::Ok);

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 using namespace oreslang::runtime::vm;
 // Defined by the guest object. A host that loads a library instead never refers to it.

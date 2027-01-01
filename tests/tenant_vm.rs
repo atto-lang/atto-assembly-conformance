@@ -24,6 +24,12 @@ fn run(programs: &[&[u8]], source: &str) {
     for (backend, guest) in objects(programs) { run_guest(backend, &guest, source); }
 }
 fn run_guest(backend: &str, guest: &[u8], source: &str) {
+    let text = host_output(guest, source, &[]);
+    println!("{backend}: {text}");
+    assert!(text.starts_with("PASS"), "{backend}: {text}");
+}
+/// What a host linked with this guest prints. The host must succeed.
+fn host_output(guest: &[u8], source: &str, args: &[String]) -> String {
     let runtime = PathBuf::from(env::var_os("ATTO_LLVM_SOURCE").expect("ATTO_LLVM_SOURCE")).join("src/main/cpp");
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = tempfile::tempdir().unwrap();
@@ -35,10 +41,10 @@ fn run_guest(backend: &str, guest: &[u8], source: &str) {
         .arg(dir.path().join("guest.o")).arg("-o").arg(&host)
         .status().unwrap();
     assert!(built.success());
-    let run = Command::new(&host).output().unwrap();
-    let text = String::from_utf8_lossy(&run.stdout);
-    println!("{backend}: {text}");
-    assert!(run.status.success() && text.starts_with("PASS"), "{backend}: {} {text}", run.status);
+    let run = Command::new(&host).args(args).output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(run.status.success(), "{} {text}", run.status);
+    text
 }
 
 #[test]
@@ -239,4 +245,68 @@ fn run_loaded(backend: &str, guest: &[u8], keys: [[u8; 32]; 2]) {
     let text = String::from_utf8_lossy(&run.stdout);
     println!("{backend}: {text}");
     assert!(run.status.success() && text.starts_with("PASS"), "{backend}: {} {text}", run.status);
+}
+
+#[path = "support/random_calls.rs"]
+mod random_calls;
+
+/// Random programs full of nested calls, each run as one actor over several turns. The expected
+/// replies come from an evaluator that gives every call its own locals.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v6_calls_mean_what_a_real_call_means() {
+    let inputs = [0, 1, -1, 7, i32::MIN, 12345];
+    for seed in 1..=3 {
+        let (programs, covered) = random_calls::programs(seed, 64);
+        // Without these the comparison would prove little.
+        assert!(covered.kept > 200 && covered.nested > 100, "{covered:?}");
+        let mut expected = String::new();
+        let mut traps = 0;
+        for (kind, p) in programs.iter().enumerate() {
+            let mut memory = [0u8; 256];
+            for input in inputs {
+                let reply = p.turn(input, &mut memory);
+                traps += usize::from(reply.is_err());
+                expected += &match reply {
+                    Ok(v) => format!("{kind} ok {v}\n"),
+                    Err(code) => format!("{kind} trap {code}\n"),
+                };
+            }
+        }
+        assert!((20..300).contains(&traps), "{traps}");
+        let bytes: Vec<Vec<u8>> = programs.iter().map(|p| p.encode()).collect();
+        let bytes: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
+        for (backend, guest) in objects(&bytes) {
+            let out = host_output(&guest, "tenant_vm_calls_host.cpp", &inputs.map(|i| i.to_string()));
+            for (got, want) in out.lines().zip(expected.lines()) {
+                let kind: usize = want.split(' ').next().unwrap().parse().unwrap();
+                assert_eq!(got, want, "{backend}, seed {seed}: {:#?}", programs[kind]);
+            }
+            assert_eq!(out.lines().count(), expected.lines().count());
+        }
+        println!("PASS: seed {seed}, 64 programs, {covered:?}, {traps} trapped turns");
+    }
+}
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v6_actors_can_name_only_themselves() {
+    const ME: &[u8] = &[0x44];
+    let (one, three) = (int(1), int(3));
+    let v6 = |body: &[&[u8]]| { let mut b = v5(8, 0, body); b[4] = 6; b };
+    // Input 0 reads the count. Input n counts one turn and sends itself n - 1, until that is 0.
+    let countdown = v6(&[
+        INPUT, ZERO, EQ, IF,
+            ZERO, ALOAD, &set(0),
+        ELSE,
+            ZERO, &one, AADD, &set(1),
+            &three, ME,
+            INPUT, &one, EQ, IF, ELSE, &three, INPUT, &one, SUB, SEND, &set(1), END,
+        END, &get(0),
+    ]);
+    // Stops itself, and replies with what the host said.
+    let quits = v6(&[ZERO, ME, ZERO, STOP]);
+    // A slot past the table, taken from the input.
+    let wild = v6(&[INPUT, ME, ZERO]);
+    run(&[&countdown, &quits, &wild], "tenant_vm_v6_host.cpp");
 }

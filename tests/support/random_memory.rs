@@ -375,7 +375,7 @@ impl Random {
     }
 }
 
-/// `count` valid programs. Those that grow past the step limit are left out.
+/// `count` valid programs. Those that grow past a limit on steps are left out.
 pub fn programs(seed: u64, count: usize) -> Vec<Program> {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut all = Vec::new();
@@ -383,7 +383,7 @@ pub fn programs(seed: u64, count: usize) -> Vec<Program> {
         let p = random.program();
         match atto_assembly_validator::validate(&p.encode()) {
             Ok(()) => all.push(p),
-            Err(why) => assert!(matches!(why, "budget" | "repeat budget"), "{why}: {p:#?}"),
+            Err(why) => assert!(matches!(why, "budget" | "repeat budget" | "steps with the kept tail" | "steps that take memory"), "{why}: {p:#?}"),
         }
     }
     all

@@ -1,4 +1,4 @@
-//! Random v7 actors with typed values, calls and kept state, and what each of their turns must give.
+//! Random v7 and v8 actors with typed values, calls and kept state, and what each of their turns must give.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ty { I32, I64 }
@@ -11,7 +11,10 @@ impl Ty {
 /// An i32 is held sign-extended.
 #[derive(Debug, Clone)]
 enum Expr {
-    Const(Ty, i64), Input, Get(u8), Load(Ty, Box<Expr>),
+    Const(Ty, i64), Input, Get(u8),
+    /// v8. A word of the message, and whether the start step runs for the first time.
+    Word(u8), First,
+    Load(Ty, Box<Expr>),
     /// Opcode and operands. 2 to 26 take two i32, and 0x61 to 0x71 two i64.
     Binary(u8, Box<[Expr; 2]>),
     Extend(Box<Expr>), Narrow(Box<Expr>),
@@ -19,13 +22,35 @@ enum Expr {
     Call(u8, Vec<Expr>),
 }
 #[derive(Debug, Clone)]
-enum Stmt { Set(u8, Expr), Store(Ty, Expr, Expr), If(Expr, Vec<Stmt>, Vec<Stmt>), Repeat(u8, Vec<Stmt>), Fail }
+enum Stmt {
+    /// v8. Calls a function with any number of results, and keeps each in a slot.
+    Spread(u8, Vec<Expr>, Vec<u8>),
+    Set(u8, Expr), Store(Ty, Expr, Expr), If(Expr, Vec<Stmt>, Vec<Stmt>), Repeat(u8, Vec<Stmt>), Fail,
+}
 /// Its slots are the parameters and then the locals.
 #[derive(Debug, Clone)]
-struct Function { params: usize, slots: Vec<Ty>, body: Vec<Stmt>, result: Expr, gives: Ty }
+struct Function { params: usize, slots: Vec<Ty>, body: Vec<Stmt>, results: Vec<Expr>, gives: Vec<Ty> }
 /// The last function is the entry. Each actor has 256 bytes of memory.
 #[derive(Debug, Clone)]
-pub struct Program { pub message: Ty, kept: u16, functions: Vec<Function> }
+pub struct Program {
+    pub message: Ty,
+    /// v8. How many words a message has, and how many the arguments of the start step, which is the function before the entry.
+    pub words: Option<(u8, Option<u8>)>,
+    kept: u16,
+    functions: Vec<Function>,
+}
+
+/// What an actor keeps.
+#[derive(Default)]
+pub struct State {
+    bytes: Vec<u8>,
+    /// Whether its start step ever succeeded, and whether it did since the last restart.
+    done: bool,
+    begun: bool,
+}
+
+/// Word `n` of a message made from `input`.
+fn word(input: i64, n: u8) -> i64 { input.wrapping_add(n.into()) }
 
 const MEMORY: usize = 256;
 
@@ -58,50 +83,82 @@ pub fn binary64(op: u8, x: i64, y: i64) -> Result<i64, i32> {
 impl Program {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = b"ATAB\x07\x08\x01".to_vec();
-        out.push(self.message.tag());
-        out.extend(self.kept.to_le_bytes());
+        if let Some((message, start)) = self.words {
+            out[4] = 8;
+            out.extend(self.kept.to_le_bytes());
+            let shape = |words: u8| std::iter::once(words).chain((0..words).map(|_| 2));
+            out.extend(shape(message));
+            out.push(start.is_some().into());
+            if let Some(start) = start { out.extend(shape(start)); }
+        } else {
+            out.push(self.message.tag());
+            out.extend(self.kept.to_le_bytes());
+        }
         out.push(self.functions.len() as u8);
         for f in &self.functions {
             out.extend([f.params as u8, (f.slots.len() - f.params) as u8]);
             out.extend(f.slots.iter().map(|t| t.tag()));
-            out.extend([f.gives.tag(), 0]);
+            if self.words.is_some() { out.push(f.gives.len() as u8); }
+            out.extend(f.gives.iter().map(|t| t.tag()));
+            out.push(0);
             f.body.iter().for_each(|s| s.encode(&mut out));
-            f.result.encode(&mut out);
+            f.results.iter().for_each(|e| e.encode(&mut out));
             out.push(255);
         }
         out
     }
 
-    pub fn reply(&self) -> Ty { self.functions[self.functions.len() - 1].gives }
+    /// The type of the only reply of a v7 actor.
+    pub fn reply(&self) -> Ty { self.functions[self.functions.len() - 1].gives[0] }
 
-    /// One turn: the reply, or the negated trap status, and whether the turn wrote new state. `state` is what
+    /// One turn: the replies, or the negated trap status, and whether the turn wrote new state. `state` is what
     /// the actor keeps, and only a turn that replies changes it.
-    pub fn turn(&self, input: i64, state: &mut Vec<u8>) -> (Result<i64, i32>, bool) {
-        state.resize(self.kept as usize, 0);
+    pub fn turn(&self, input: i64, state: &mut State) -> (Result<Vec<i64>, i32>, bool) {
+        self.run(self.functions.len() - 1, input, false, state)
+    }
+
+    /// Runs the start step with arguments made from `input`. Gives an error, or whether it was not the first time.
+    pub fn start(&self, input: i64, state: &mut State) -> Result<bool, i32> {
+        let before = state.done;
+        self.run(self.functions.len() - 2, input, !before, state).0?;
+        (state.done, state.begun) = (true, true);
+        Ok(before)
+    }
+    /// Whether the start step has to run before the next message.
+    pub fn starts(&self, state: &State) -> bool { matches!(self.words, Some((_, Some(_)))) && !state.begun }
+
+    fn run(&self, function: usize, input: i64, first: bool, state: &mut State) -> (Result<Vec<i64>, i32>, bool) {
+        state.bytes.resize(self.kept as usize, 0);
         let mut memory = [0; MEMORY];
-        memory[..state.len()].copy_from_slice(state);
-        let mut turn = Turn { functions: &self.functions, input, memory };
-        let reply = turn.call(self.functions.len() - 1, vec![]);
-        let new = &turn.memory[..state.len()];
-        let wrote = *new != state[..];
-        if reply.is_ok() { state.copy_from_slice(new); }
+        memory[..state.bytes.len()].copy_from_slice(&state.bytes);
+        let mut turn = Turn { functions: &self.functions, input, first, memory };
+        let reply = turn.call(function, vec![]);
+        let new = &turn.memory[..state.bytes.len()];
+        let wrote = *new != state.bytes[..];
+        // A turn that fails restarts the actor.
+        if reply.is_ok() { state.bytes.copy_from_slice(new); } else { state.begun = false; }
         (reply, wrote)
     }
 }
 
-struct Turn<'a> { functions: &'a [Function], input: i64, memory: [u8; MEMORY] }
+struct Turn<'a> { functions: &'a [Function], input: i64, first: bool, memory: [u8; MEMORY] }
 
 impl Turn<'_> {
-    fn call(&mut self, index: usize, mut slots: Vec<i64>) -> Result<i64, i32> {
+    fn call(&mut self, index: usize, mut slots: Vec<i64>) -> Result<Vec<i64>, i32> {
         let f = &self.functions[index];
         slots.resize(f.slots.len(), 0);
         self.run(&f.body, &mut slots)?;
-        self.value(&f.result, &mut slots)
+        f.results.iter().map(|e| self.value(e, &mut slots)).collect()
     }
 
     fn run(&mut self, body: &[Stmt], slots: &mut Vec<i64>) -> Result<(), i32> {
         for s in body {
             match s {
+                Stmt::Spread(f, args, to) => {
+                    let args = args.iter().map(|a| self.value(a, slots)).collect::<Result<_, _>>()?;
+                    // The last result is stored first.
+                    for (n, value) in to.iter().zip(self.call(*f as usize, args)?).rev() { slots[*n as usize] = value; }
+                }
                 Stmt::Set(n, e) => slots[*n as usize] = self.value(e, slots)?,
                 Stmt::Store(ty, at, e) => {
                     let (at, v) = (self.value(at, slots)?, self.value(e, slots)?);
@@ -128,6 +185,8 @@ impl Turn<'_> {
         Ok(match e {
             Expr::Const(_, n) => *n,
             Expr::Input => self.input,
+            Expr::Word(n) => word(self.input, *n),
+            Expr::First => self.first.into(),
             Expr::Get(n) => slots[*n as usize],
             Expr::Load(ty, at) => {
                 let at = Self::offset(*ty, self.value(at, slots)?)?;
@@ -140,7 +199,7 @@ impl Turn<'_> {
             Expr::Narrow(e) => i32::try_from(self.value(e, slots)?).map_err(|_| -2)?.into(),
             Expr::Call(f, args) => {
                 let args = args.iter().map(|a| self.value(a, slots)).collect::<Result<_, _>>()?;
-                self.call(*f as usize, args)?
+                self.call(*f as usize, args)?[0]
             }
             Expr::Binary(op, sides) => {
                 let (x, y) = (self.value(&sides[0], slots)?, self.value(&sides[1], slots)?);
@@ -163,6 +222,8 @@ impl Expr {
             Expr::Const(I32, n) => { out.push(1); out.extend((*n as i32).to_le_bytes()); }
             Expr::Const(I64, n) => { out.push(0x60); out.extend(n.to_le_bytes()); }
             Expr::Input => out.push(0x43),
+            Expr::Word(n) => out.extend([0x43, *n]),
+            Expr::First => out.push(0x47),
             Expr::Get(n) => out.extend([0x20, *n]),
             Expr::Load(ty, at) => { at.encode(out); out.push(match ty { I32 => 0x30, I64 => 0x74 }); }
             Expr::Extend(e) => { e.encode(out); out.push(0x72); }
@@ -177,6 +238,11 @@ impl Stmt {
     fn encode(&self, out: &mut Vec<u8>) {
         let all = |body: &[Stmt], out: &mut Vec<u8>| body.iter().for_each(|s| s.encode(out));
         match self {
+            Stmt::Spread(f, args, to) => {
+                args.iter().for_each(|a| a.encode(out));
+                out.extend([0x22, *f]);
+                to.iter().rev().for_each(|n| out.extend([0x21, *n]));
+            }
             Stmt::Set(n, e) => { e.encode(out); out.extend([0x21, *n]); }
             Stmt::Store(ty, at, e) => { at.encode(out); e.encode(out); out.push(match ty { I32 => 0x31, I64 => 0x75 }); }
             Stmt::If(c, yes, no) => { c.encode(out); out.push(0x23); all(yes, out); out.push(0x24); all(no, out); out.push(0x25); }
@@ -189,7 +255,11 @@ impl Stmt {
 /// xorshift64*, so a seed always gives the same programs.
 struct Random(u64);
 /// What an expression may use.
-struct Scope<'a> { message: Ty, slots: &'a [Ty], callable: &'a [Function] }
+struct Scope<'a> {
+    message: Ty, slots: &'a [Ty], callable: &'a [Function],
+    /// v8. How many words it may read, and whether it is the start step.
+    words: Option<u8>, first: bool,
+}
 
 impl Random {
     fn below(&mut self, n: usize) -> usize {
@@ -210,12 +280,14 @@ impl Random {
             let slots: Vec<u8> = (0..scope.slots.len()).filter(|n| scope.slots[*n] == ty).map(|n| n as u8).collect();
             return match self.below(3) {
                 0 if !slots.is_empty() => Expr::Get(self.of(&slots)),
-                1 if scope.message == ty => Expr::Input,
+                1 if scope.words.is_some_and(|n| n > 0) && ty == I64 => Expr::Word(self.below(scope.words.unwrap_or(1).into()) as u8),
+                1 if scope.first && ty == I32 => Expr::First,
+                1 if scope.words.is_none() && scope.message == ty => Expr::Input,
                 _ if ty == I32 => Expr::Const(I32, self.of(&[0, 1, 2, -1, 13, i32::MAX.into(), i32::MIN.into()])),
                 _ => Expr::Const(I64, self.of(&[0, 1, 2, -1, 7, 63, 1 << 31, 1 << 40, i64::MAX, i64::MIN])),
             };
         }
-        let callable: Vec<usize> = (0..scope.callable.len()).filter(|f| scope.callable[*f].gives == ty).collect();
+        let callable: Vec<usize> = (0..scope.callable.len()).filter(|f| scope.callable[*f].gives == [ty]).collect();
         match (self.below(8), ty) {
             (0 | 1, _) if !callable.is_empty() => {
                 let f = self.of(&callable);
@@ -263,7 +335,22 @@ impl Random {
         Expr::Binary(4, Box::new([Expr::Binary(17, Box::new([at, Expr::Const(I32, 0)])), Expr::Const(I32, n)]))
     }
 
+    /// A call whose results all have a slot of their type.
+    fn spread(&mut self, scope: &Scope) -> Option<Stmt> {
+        let f = self.below(scope.callable.len().max(1));
+        let called = scope.callable.get(f)?;
+        let to: Option<Vec<u8>> = called.gives.iter().map(|ty| {
+            let fits: Vec<u8> = (0..scope.slots.len()).filter(|n| scope.slots[*n] == *ty).map(|n| n as u8).collect();
+            if fits.is_empty() { None } else { Some(self.of(&fits)) }
+        }).collect();
+        let args = called.slots[..called.params].iter().map(|ty| self.expr(scope, *ty, 1)).collect();
+        Some(Stmt::Spread(f as u8, args, to?))
+    }
+
     fn stmt(&mut self, scope: &Scope, size: usize) -> Stmt {
+        if scope.words.is_some() && self.below(4) == 0 {
+            if let Some(call) = self.spread(scope) { return call; }
+        }
         match self.below(if size == 0 { 6 } else { 9 }) {
             0..=2 if !scope.slots.is_empty() => {
                 let n = self.below(scope.slots.len());
@@ -285,6 +372,34 @@ impl Random {
         (0..1 + self.below(2)).map(|_| self.stmt(scope, size)).collect()
     }
 
+    fn types(&mut self, count: usize) -> Vec<Ty> { (0..count).map(|_| self.ty()).collect() }
+
+    /// Functions may read only the words that the message and the arguments both have.
+    fn words_program(&mut self) -> Program {
+        let message = self.below(17) as u8;
+        let start = if self.below(3) > 0 { Some(self.below(17) as u8) } else { None };
+        let roots = 1 + usize::from(start.is_some());
+        let count = roots + self.below(4);
+        let mut functions: Vec<Function> = Vec::new();
+        for i in 0..count {
+            let (entry, step) = (i + 1 == count, start.is_some() && i + 2 == count);
+            let params = if entry || step { 0 } else { self.below(5) };
+            let many = if self.below(8) == 0 { 64 - params } else { self.below(7) };
+            let slots = self.types(params + many);
+            let gives = match (entry, step) {
+                (true, _) => vec![I64; self.of(&[0, 1, 2, 3, 16])],
+                (_, true) => vec![],
+                _ => { let n = self.of(&[0, 1, 1, 1, 2, 3, 5]); self.types(n) }
+            };
+            let words = if entry { message } else if step { start.unwrap_or(0) } else { message.min(start.unwrap_or(16)) };
+            let scope = Scope { message: I64, slots: &slots, callable: &functions[..i.min(count - roots)], words: Some(words), first: step };
+            let size = if gives.len() > 3 { 1 } else { 2 };
+            let (body, results) = (self.block(&scope, 1), gives.iter().map(|ty| self.expr(&scope, *ty, size)).collect());
+            functions.push(Function { params, slots, body, results, gives });
+        }
+        Program { message: I64, words: Some((message, start)), kept: self.of(&[0, 8, 64, 256, 256]), functions }
+    }
+
     fn program(&mut self) -> Program {
         let (message, count) = (self.ty(), 2 + self.below(4));
         let mut functions: Vec<Function> = Vec::new();
@@ -292,20 +407,24 @@ impl Random {
             let params = if i + 1 == count { 0 } else { self.below(4) };
             let slots: Vec<Ty> = (0..params + self.below(4)).map(|_| self.ty()).collect();
             let gives = self.ty();
-            let scope = Scope { message, slots: &slots, callable: &functions };
+            let scope = Scope { message, slots: &slots, callable: &functions, words: None, first: false };
             let (body, result) = (self.block(&scope, 1), self.expr(&scope, gives, 3));
-            functions.push(Function { params, slots, body, result, gives });
+            functions.push(Function { params, slots, body, results: vec![result], gives: vec![gives] });
         }
-        Program { message, kept: self.of(&[0, 8, 16, 64, 128, 256, 256, 256]), functions }
+        Program { message, words: None, kept: self.of(&[0, 8, 16, 64, 128, 256, 256, 256]), functions }
     }
 }
 
 /// `count` valid programs. Those that grow past the step limit are left out.
-pub fn programs(seed: u64, count: usize) -> Vec<Program> {
+pub fn programs(seed: u64, count: usize) -> Vec<Program> { valid(seed, count, Random::program) }
+/// The same for v8.
+pub fn words_programs(seed: u64, count: usize) -> Vec<Program> { valid(seed, count, Random::words_program) }
+
+fn valid(seed: u64, count: usize, program: fn(&mut Random) -> Program) -> Vec<Program> {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut all = Vec::new();
     while all.len() < count {
-        let p = random.program();
+        let p = program(&mut random);
         match atto_assembly_validator::validate(&p.encode()) {
             Ok(()) => all.push(p),
             Err(why) => assert!(matches!(why, "budget" | "repeat budget"), "{why}: {p:#?}"),

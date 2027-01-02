@@ -694,6 +694,69 @@ fn v9_actors_mean_what_the_evaluator_says() {
     println!("PASS: {text}");
 }
 
+/// Changes a few bytes of a program behind `from`, and gives the result if it is still valid and always ends.
+fn damaged(program: &[u8], from: usize, random: &mut u64) -> Option<Vec<u8>> {
+    use atto_assembly_validator::structured::{plan_tenant, Step};
+    let mut below = |n: usize| { *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17; (*random >> 8) as usize % n };
+    let mut b = program.to_vec();
+    for _ in 0..1 + below(3) {
+        let at = from + below(b.len() - from);
+        match below(6) {
+            0 => b[at] = below(256) as u8,
+            1 => b[at] ^= 1 << below(8),
+            // Most instructions of v9 are here.
+            2 => b[at] = [0x20, 0x43, 0x48, 0x49, 0x4a, 0x4b, 0x54, 0x56, 0x57, 0x61, 0x62, 0x64, 0x68, 0x70, 0x72, 0x74, 0x75, 0x76, 0x77, 0x79][below(20)],
+            3 => { b.remove(at); }
+            4 => { let end = (at + below(20)).min(b.len()); b.drain(at..end); }
+            _ => { let end = (at + below(20)).min(b.len()); let part = b[at..end].to_vec(); let to = from + below(b.len() - from); b.splice(to..to, part); }
+        }
+        if b.len() <= from { return None; }
+    }
+    let plan = plan_tenant(&b).ok()?;
+    // A loop may never end, and what a message to another actor does depends on when it runs. Other tests have those.
+    let plain = plan.bodies().flatten().all(|step| !step.uses_slots() && !matches!(step, Step::Loop));
+    (plain && b != program).then_some(b)
+}
+
+/// Programs that no compiler wrote: valid ones with damage that the validator does not object to. Nothing says what they should
+/// do, but both backends have to do the same, and the runtime has to go on.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn damaged_programs_do_the_same_on_both_backends() {
+    let inputs: [(i64, usize); 12] = [(1000, 600), (5, 64), (1, 0), (-1, 1), (i64::MIN, 9), (64, 64), (0, 0), (-5, 4096), (i64::MAX, 15), (9, 5000), (500, 250), (255, 31)];
+    let mut random = 0x9e37_79b9_7f4a_7c15;
+    let (mut replied, mut restarted, mut changed) = (0, 0, 0);
+    for seed in 101..=104 {
+        let (mut programs, mut originals, mut args) = (Vec::new(), Vec::new(), Vec::new());
+        for p in random_memory::programs(seed, 64) {
+            let whole = p.encode();
+            // Up to the number of functions. What comes before says what a message is, which the host has to know.
+            let from = 13 + p.start.map_or(1, |most| 3 + usize::from(most.is_some())) + 1;
+            let Some(b) = (0..2000).find_map(|_| damaged(&whole, from, &mut random)) else { continue };
+            args.push(format!("{},{}", u8::from(p.message), p.start.map_or(-1, |most| i32::from(most.is_some()))));
+            programs.push(b);
+            originals.push(whole);
+        }
+        args.push("--".into());
+        args.extend(inputs.map(|(word, length)| format!("{word},{length}")));
+        let run = |programs: &[Vec<u8>]| objects(&programs.iter().map(|b| &b[..]).collect::<Vec<_>>()).map(|(_, guest)| host_output(&guest, "tenant_vm_tails_host.cpp", &args));
+        let [cranelift, llvm] = run(&programs);
+        for (n, (a, b)) in cranelift.lines().zip(llvm.lines()).enumerate() {
+            assert_eq!(a, b, "seed {seed}, turn {}: {:02x?}", n % inputs.len(), programs[n / inputs.len()]);
+        }
+        assert_eq!(cranelift.lines().count(), programs.len() * inputs.len());
+        assert_eq!(llvm.lines().count(), programs.len() * inputs.len());
+        replied += cranelift.lines().filter(|line| line.ends_with('.')).count();
+        restarted += cranelift.lines().filter(|line| line.ends_with("restarted")).count();
+        let [before, _] = run(&originals);
+        changed += before.lines().zip(cranelift.lines()).filter(|(a, b)| a != b).count();
+    }
+    let text = format!("{replied} turns that replied, {restarted} that trapped, and {changed} that did something else than before the damage");
+    // Without these the comparison would prove little.
+    assert!(replied > 500 && restarted > 200 && changed > 300, "{text}");
+    println!("PASS: {text}");
+}
+
 const TAIL: &[u8] = &[0x4b];
 const TAKE: &[u8] = &[0x48];
 const USED: &[u8] = &[0x49];

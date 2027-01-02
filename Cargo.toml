@@ -3,8 +3,12 @@ name = "atto-assembly-conformance"
 version = "0.0.1"
 edition = "2021"
 [dev-dependencies]
-atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "8cc5524f8bb238c0e16fb8ea3202dfff13d51446", features = ["commit-test"] }
-atto-assembly-llvm = { git = "https://github.com/atto-lang/atto-assembly-aot.llvm", rev = "b5d01a0dd366719d2091d90aeab447153c7cdbc3", features = ["commit-test"] }
-atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "cad4a8eac3bc7f860caf63ef5e900d46a3394b43" }
+atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "d12e67714ba3bd96dcf37948e3e448916cc975ee", features = ["commit-test"] }
+atto-assembly-llvm = { git = "https://github.com/atto-lang/atto-assembly-aot.llvm", rev = "3f5363a9252e6ce286fd0062490cf1ce3bae1fc1", features = ["commit-test"] }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "8d75b0dda63988bbdbf6466ea26f285c749c4709" }
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "b50919efb310ba3138e4cac294b3ffa6f3aba832" }
 tempfile = "3"
+
+# The compilers are slow without optimization, and these tests measure them.
+[profile.dev.package."*"]
+opt-level = 2

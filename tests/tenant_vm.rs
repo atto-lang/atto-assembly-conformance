@@ -413,13 +413,13 @@ fn v7_actors_mean_what_the_evaluator_says() {
         let programs = random_actors::programs(seed, 64);
         let mut expected = String::new();
         for (kind, p) in programs.iter().enumerate() {
-            let mut state = Vec::new();
+            let mut state = random_actors::State::default();
             for input in inputs {
                 let (reply, wrote) = p.turn(input, &mut state);
                 traps += usize::from(reply.is_err());
                 changed += usize::from(reply.is_ok() && wrote);
                 undone += usize::from(reply.is_err() && wrote);
-                expected += &line(kind, p.reply().bytes(), reply);
+                expected += &line(kind, p.reply().bytes(), reply.map(|r| r[0]));
             }
         }
         let widths: String = programs.iter().map(|p| p.message.bytes().to_string()).collect();
@@ -483,4 +483,162 @@ fn v7_failed_turns_leave_no_trace() {
     let broken = clang().compile_with_commit_fault(&programs, 77, false).unwrap();
     let key = clang().tenant_artifact_key(&programs);
     assert!(!broken.windows(32).any(|w| w == key));
+}
+
+/// A reference to an actor, in a message or in the arguments of a start step.
+const ACTOR: u8 = 3;
+/// The locals, the results and the body of a v8 function. It takes no parameters and has the actor effect.
+type Part<'a> = (&'a [u8], &'a [u8], Vec<u8>);
+/// A v8 module with 256 bytes of memory. `start` has the types of the arguments and the start step.
+fn v8(mode: u8, kept: u16, message: &[u8], start: Option<(&[u8], Part)>, turn: Part) -> Vec<u8> {
+    let mut b = b"ATAB\x08\x08".to_vec();
+    b.push(mode);
+    b.extend(kept.to_le_bytes());
+    b.push(message.len() as u8);
+    b.extend(message);
+    b.push(start.is_some().into());
+    let mut parts = vec![turn];
+    if let Some((arguments, step)) = start {
+        b.push(arguments.len() as u8);
+        b.extend(arguments);
+        parts.insert(0, step);
+    }
+    b.push(parts.len() as u8);
+    for (locals, results, body) in parts {
+        b.extend([0, locals.len() as u8]);
+        b.extend([locals, &[results.len() as u8], results, &[1], &body, &[255]].concat());
+    }
+    b
+}
+fn input(n: u8) -> [u8; 2] { [0x43, n] }
+/// Pop a slot, and put word `n` of the message there.
+fn receive(n: u8) -> [u8; 2] { [0x46, n] }
+fn send(types: &[u8]) -> Vec<u8> { [&[0x41, types.len() as u8], types].concat() }
+fn start(kind: u8, types: &[u8]) -> Vec<u8> { [&[0x45, kind, types.len() as u8], types].concat() }
+const FIRST: &[u8] = &[0x47];
+const ADD64: &[u8] = &[0x61];
+const EQ64: &[u8] = &[0x6c];
+const LT64: &[u8] = &[0x6e];
+
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v8_words_references_and_start_steps() {
+    let add = |at: i32, what: &[u8]| [&int(at), &int(at)[..], LOAD64, what, ADD64, STORE64].concat();
+    let when = |test: &[u8], then: &[u8]| [test, IF, then, ELSE, END].concat();
+    let word = |at: i32| [&int(at)[..], LOAD64].concat();
+    // Keeps the last number it got, how many and their sum. The smallest number asks for them.
+    let log = v8(1, 24, &[I64], None, (&[], &[I64, I64, I64], [
+        &[&input(0)[..], &long(i64::MIN), &[0x6d]].concat()[..], IF,
+        ZERO, &input(0), STORE64, &add(8, &long(1)), &add(16, &input(0)), ELSE, END, &word(0), &word(8), &word(16),
+    ].concat()));
+    // Keeps a total, and how often its start step ran, in all and for the first time. Reports the total to the actor it was
+    // started with. Fails on a negative number, after it changed everything.
+    let (at_log, report) = (int(0), [ZERO, &word(0), &send(&[I64]), &set(0)].concat());
+    let negative = when(&[&input(0)[..], &long(0), LT64].concat(), FAIL);
+    let cell = v8(1, 24, &[I64], Some((&[I64, ACTOR], (&[I32], &[], [
+        &at_log[..], &receive(1), &when(FIRST, &[&add(0, &input(0))[..], &add(16, &long(1))].concat()), &add(8, &long(1)), &report, &negative,
+    ].concat()))), (&[I32], &[I64, I64, I64], [
+        &add(0, &input(0))[..], &report, &negative, &word(0), &word(8), &word(16),
+    ].concat()));
+    // Slot 1 has the cell, and slot 2 the actor that the message names.
+    let (own, given) = (int(1), int(2));
+    let shape = [I64, I64, ACTOR];
+    let begin = [&own[..], &input(1), &given, &start(1, &[I64, ACTOR]), &set(0)].concat();
+    let command = |n: i64, then: &[u8]| when(&[&input(0)[..], &long(n), EQ64].concat(), then);
+    let driver = v8(1, 0, &shape, None, (&[I32], &[I64], [
+        &given[..], &receive(2),
+        &command(0, &begin),
+        &command(1, &[&own[..], &input(1), &send(&[I64]), &set(0)].concat()),
+        &command(2, &[&given[..], &long(3), &long(0), &own, &send(&shape), &set(0)].concat()),
+        &command(3, &[&own[..], &receive(2)].concat()),
+        &command(4, &[&begin[..], &own, &input(1), &send(&[I64]), &set(0), FAIL].concat()),
+        &get(0), EXTEND,
+    ].concat()));
+    let sixteen = [I64; 16];
+    let reversed: Vec<u8> = (0..16).rev().flat_map(input).collect();
+    let (reverse, parallel) = (v8(1, 0, &sixteen, None, (&[], &sixteen, reversed.clone())), v8(0, 0, &sixteen, None, (&[], &sixteen, reversed)));
+    // Sends the driver the words it wants, with a number where it wants a reference.
+    let forger = v8(1, 0, &[ACTOR, I64], None, (&[], &[I64], [
+        &own[..], &receive(0), &own, &long(0), &long(1), &input(1), &send(&[I64, I64, I64]), EXTEND,
+    ].concat()));
+    let empty = v8(1, 0, &[], None, (&[], &[], vec![]));
+    let opener = v8(1, 0, &[], None, (&[], &[I64], [&own[..], &long(1), &given, &start(1, &[I64, ACTOR]), EXTEND].concat()));
+    let programs: [&[u8]; 8] = [&log, &cell, &driver, &reverse, &parallel, &forger, &empty, &opener];
+
+    let check = |backend: &str, guest: &[u8], mode: &str| {
+        let text = host_output(guest, "tenant_vm_v8_host.cpp", &[mode.to_string()]);
+        println!("{backend}, {mode}: {text}");
+        assert!(text.starts_with("PASS"), "{backend}, {mode}: {text}");
+    };
+    for (backend, guest) in objects(&programs) { check(backend, &guest, "plain"); }
+    check("cranelift", &atto_assembly_cranelift::compile_with_commit_fault(&programs, 77, false).unwrap(), "fault");
+    check("llvm", &clang().compile_with_commit_fault(&programs, 77, false).unwrap(), "fault");
+
+    // An actor is started with what its start step takes, and only then.
+    let spawns = |body: Vec<u8>| v8(1, 0, &[], None, (&[], &[I64], [body, EXTEND.to_vec()].concat()));
+    for (body, good) in [
+        ([&own[..], &spawn(1)].concat(), true),
+        ([&own[..], &spawn(0)].concat(), false),
+        ([&own[..], &long(1), &own, &start(0, &[I64, ACTOR])].concat(), true),
+        ([&own[..], &long(1), &start(0, &[I64])].concat(), false),
+        ([&own[..], &long(1), &long(1), &start(0, &[I64, I64])].concat(), false),
+        ([&own[..], &start(1, &[])].concat(), false),
+        ([&own[..], &spawn(3)].concat(), false),
+        ([&own[..], &start(3, &[])].concat(), false),
+    ] {
+        let spawner = spawns(body.clone());
+        let programs: [&[u8]; 3] = [&cell, &log, &spawner];
+        assert_eq!(atto_assembly_cranelift::compile_tenant_module(&programs).is_ok(), good, "{body:x?}");
+        assert_eq!(clang().compile_tenant_module(&programs).is_ok(), good, "{body:x?}");
+    }
+}
+
+/// The same as for v7, with messages and replies of any number of words, functions with several results, up to 64 places, and
+/// start steps. One that fails runs again before the next message, and so does every one after a restart.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v8_actors_mean_what_the_evaluator_says() {
+    let inputs = [5, 1, -1, 7, i32::MIN.into(), 12345, 1, 64, 0, 3, 1000, -5, i64::MAX, 77, -64, 9, i64::MIN, 500, 0, -2, 31];
+    let (mut replied, mut traps, mut undone, mut failed_starts, mut again) = (0, 0, 0, 0, 0);
+    for seed in 1..=4 {
+        let programs = random_actors::words_programs(seed, 64);
+        let (mut expected, mut args) = (String::new(), Vec::new());
+        for (kind, p) in programs.iter().enumerate() {
+            let (words, arguments) = p.words.unwrap();
+            args.push(format!("{words},{}", arguments.map_or(-1, i32::from)));
+            let mut state = random_actors::State::default();
+            for (n, input) in inputs.into_iter().enumerate() {
+                let mut reply = Ok(vec![]);
+                if p.starts(&state) {
+                    match p.start(inputs[0], &mut state) { Ok(before) => again += usize::from(before), Err(why) => { failed_starts += 1; reply = Err(why); } }
+                }
+                if reply.is_ok() && (n > 0 || arguments.is_none()) {
+                    let wrote;
+                    (reply, wrote) = p.turn(input, &mut state);
+                    traps += usize::from(reply.is_err());
+                    undone += usize::from(reply.is_err() && wrote);
+                }
+                replied += usize::from(reply.is_ok());
+                expected += &match reply {
+                    Ok(words) => format!("{kind} ok{}\n", words.iter().map(|w| format!(" {w}")).collect::<String>()),
+                    Err(_) => format!("{kind} restarted\n"),
+                };
+            }
+        }
+        args.push("--".into());
+        args.extend(inputs.map(|i| i.to_string()));
+        let bytes: Vec<Vec<u8>> = programs.iter().map(|p| p.encode()).collect();
+        for (backend, guest) in objects(&bytes.iter().map(|b| &b[..]).collect::<Vec<_>>()) {
+            let out = host_output(&guest, "tenant_vm_words_host.cpp", &args);
+            for (n, (got, want)) in out.lines().zip(expected.lines()).enumerate() {
+                assert_eq!(got, want, "{backend}, seed {seed}, turn {}: {:#?}", n % inputs.len(), programs[n / inputs.len()]);
+            }
+            assert_eq!(out.lines().count(), expected.lines().count());
+        }
+    }
+    let text = format!("256 programs, {replied} turns that replied, {traps} that trapped, {undone} whose changes were undone, \
+        {failed_starts} failed start steps, and {again} that ran again after a restart");
+    // Without these the comparison would prove little.
+    assert!(replied > 2000 && traps > 400 && undone > 100 && failed_starts > 200 && again > 100, "{text}");
+    println!("PASS: {text}");
 }

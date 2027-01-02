@@ -3,9 +3,9 @@ name = "atto-assembly-conformance"
 version = "0.0.1"
 edition = "2021"
 [dev-dependencies]
-atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "d12e67714ba3bd96dcf37948e3e448916cc975ee", features = ["commit-test"] }
-atto-assembly-llvm = { git = "https://github.com/atto-lang/atto-assembly-aot.llvm", rev = "3f5363a9252e6ce286fd0062490cf1ce3bae1fc1", features = ["commit-test"] }
-atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "8d75b0dda63988bbdbf6466ea26f285c749c4709" }
+atto-assembly-cranelift = { git = "https://github.com/atto-lang/atto-assembly-aot.cranelift", rev = "cca53f5d3a114dd6e01d23bf69ef2423dc1dfd82", features = ["commit-test"] }
+atto-assembly-llvm = { git = "https://github.com/atto-lang/atto-assembly-aot.llvm", rev = "28f72ad99f306367f63dfbd05522c4d38e2bdacb", features = ["commit-test"] }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "8b9ce95debfed42940de8dd03b2b8e50b5627de4" }
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "b50919efb310ba3138e4cac294b3ffa6f3aba832" }
 tempfile = "3"
 

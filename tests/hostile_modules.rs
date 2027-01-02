@@ -88,14 +88,14 @@ fn the_most_of_every_instruction_compiles_soon() {
     println!("PASS: {count} modules");
 }
 
-/// The three kinds of steps with a limit of their own, all at that limit in one body, and as many such programs as a tenant may have.
+/// The three kinds of steps with a limit of their own, all at that limit in one body, then sums, and as many such programs as a tenant may have.
 #[test]
 #[ignore = "requires clang; run explicitly"]
 fn the_slowest_tenant_compiles_in_bounded_time() {
     let [plain, tail] = children();
     let slow = [
         LONG.repeat(200), [0x56, 0x57].repeat(KEPT_TAIL_STEPS / 2), ints(1, &[0x46, 1]).repeat(SLOT_STEPS / 2), ints(1, &[0x44]).repeat(SLOT_STEPS / 2),
-        long(&longs(1, &[0x48])).repeat(TAKE_STEPS), [&LONG[..], &[0x61]].concat().repeat(2_500), vec![0x61; 199], vec![0x21, 1],
+        long(&longs(1, &[0x48])).repeat(TAKE_STEPS), [0x20, 1, 0x61].repeat(4_000), vec![0x61; 199], vec![0x21, 1],
     ].concat();
     let slow = program(&slow, false);
     let steps = plan_tenant(&slow).unwrap().steps.len();

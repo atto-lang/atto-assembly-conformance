@@ -642,3 +642,161 @@ fn v8_actors_mean_what_the_evaluator_says() {
     assert!(replied > 2000 && traps > 400 && undone > 100 && failed_starts > 200 && again > 100, "{text}");
     println!("PASS: {text}");
 }
+
+#[path = "support/random_memory.rs"]
+mod random_memory;
+
+/// Random programs that take memory, give it back, go to its end and past it, and move tails between messages, their state and
+/// their replies.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v9_actors_mean_what_the_evaluator_says() {
+    use random_memory::Gives;
+    let inputs: [(i64, usize); 24] = [
+        (1000, 600), (5, 64), (1, 0), (-1, 1), (7, 8), (i64::MIN, 9), (12345, 100), (1, 63), (64, 64), (0, 0), (3, 300), (1000, 17), (-5, 4096),
+        (i64::MAX, 15), (77, 7), (-64, 16), (9, 5000), (500, 250), (0, 33), (-2, 127), (31, 128), (8, 20000), (255, 31), (100, 40),
+    ];
+    let (mut replied, mut restarted, mut refused, mut bytes_back) = (0, 0, 0, 0);
+    for seed in 1..=6 {
+        let programs = random_memory::programs(seed, 64);
+        let (mut expected, mut args) = (Vec::new(), Vec::new());
+        for (kind, p) in programs.iter().enumerate() {
+            args.push(format!("{},{}", u8::from(p.message), p.start.map_or(-1, |most| i32::from(most.is_some()))));
+            let mut state = random_memory::State::default();
+            for (word, length) in inputs {
+                let tail: Vec<u8> = (0..length).map(|n| (7 * n as u64).wrapping_add(word as u64) as u8).collect();
+                expected.push(match p.send(word, &tail, &mut state) {
+                    Gives::Reply(words, tail) => {
+                        replied += 1;
+                        bytes_back += tail.len();
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).chain(tail).collect();
+                        format!("{kind} {}.", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                    }
+                    Gives::Refused => { refused += 1; format!("{kind} refused") }
+                    Gives::Restarted => { restarted += 1; format!("{kind} restarted") }
+                });
+            }
+        }
+        args.push("--".into());
+        args.extend(inputs.map(|(word, length)| format!("{word},{length}")));
+        let bytes: Vec<Vec<u8>> = programs.iter().map(|p| p.encode()).collect();
+        for (backend, guest) in objects(&bytes.iter().map(|b| &b[..]).collect::<Vec<_>>()) {
+            let out = host_output(&guest, "tenant_vm_tails_host.cpp", &args);
+            for (n, (got, want)) in out.lines().zip(&expected).enumerate() {
+                assert_eq!(got, want, "{backend}, seed {seed}, turn {}: {:#?}", n % inputs.len(), programs[n / inputs.len()]);
+            }
+            assert_eq!(out.lines().count(), expected.len());
+        }
+    }
+    let text = format!("384 programs, {replied} turns that replied with {bytes_back} bytes of tails, {restarted} that trapped, and {refused} messages refused");
+    // Without these the comparison would prove little.
+    assert!(replied > 3000 && restarted > 1000 && refused > 100 && bytes_back > 20_000, "{text}");
+    println!("PASS: {text}");
+}
+
+const TAIL: &[u8] = &[0x4b];
+const TAKE: &[u8] = &[0x48];
+const USED: &[u8] = &[0x49];
+const COPY: &[u8] = &[0x78];
+const COMPARE: &[u8] = &[0x79];
+const REPLY_TAIL: &[u8] = &[0x4e];
+/// Push the offset and then the length of the tail of the state, and make these the tail of the state.
+const KEPT_TAIL: &[u8] = &[0x56];
+const KEEP_TAIL: &[u8] = &[0x57];
+fn kept(n: u8) -> [u8; 3] { [0x54, n, 0] }
+fn keep(n: u8) -> [u8; 3] { [0x55, n, 0] }
+/// The log2 of the memory, the turn mode, the bytes of kept words, the log2 of the kept tail or 0, and whether messages (1) and
+/// replies (2) have a tail.
+type Memory = (u8, u8, u16, u8, u8);
+/// The types of the arguments, the log2 of their tail, and the start step.
+type Start9<'a> = (&'a [u8], u8, Part<'a>);
+fn v9((memory, mode, words, tail, tails): Memory, message: &[u8], start: Option<Start9>, turn: Part) -> Vec<u8> {
+    let mut b = [b"ATAB\x09", &[memory, mode][..], &words.to_le_bytes(), &[tail, tails, message.len() as u8], message].concat();
+    let mut parts = vec![turn];
+    if let Some((arguments, most, step)) = start {
+        b.extend([&[2, arguments.len() as u8], arguments, &[most]].concat());
+        parts.insert(0, step);
+    } else { b.push(0); }
+    b.push(parts.len() as u8);
+    for (locals, results, body) in parts {
+        b.extend([&[0, locals.len() as u8], locals, &[results.len() as u8], results, &[1], &body, &[255]].concat());
+    }
+    b
+}
+
+/// Tails in messages, arguments, replies and state, what ends at a limit, turns that overlap, and commits that fail.
+#[test]
+#[ignore = "requires ATTO_LLVM_SOURCE and a C++17 compiler; run explicitly"]
+fn v9_tails_and_memory_of_a_turn() {
+    let when = |test: &[u8], then: &[u8]| [test, IF, then, ELSE, END].concat();
+    let command = |n: i64, then: &[u8]| when(&[&input(0)[..], &long(n), EQ64].concat(), then);
+    let all: Vec<u8> = [&long(0)[..], TAIL].concat();
+    // Counts its changes, and replies with the count and with its tail. 2 appends, 3 fails after a change, and 4 changes twice.
+    let count = [&kept(0)[..], &long(1), ADD64, &keep(0)].concat();
+    let put = [&all[..], KEEP_TAIL, &count].concat();
+    let append = [
+        KEPT_TAIL, &set(1), &set(0), &get(1), TAIL, ADD64, TAKE, &set(2), &get(2), &get(0), &get(1), COPY,
+        &get(2), &get(1), ADD64, &long(0), TAIL, COPY, &get(2), &get(1), TAIL, ADD64, KEEP_TAIL, &count,
+    ].concat();
+    let store = v9((18, 1, 8, 16, 3), &[I64], None, (&[I64, I64, I64], &[I64], [
+        &command(0, &put)[..], &command(77, &put), &command(2, &append), &command(3, &[&put[..], FAIL].concat()),
+        &command(4, &[&put[..], &long(0), TAIL, &long(1), &[0x6a], KEEP_TAIL].concat()),
+        KEPT_TAIL, REPLY_TAIL, &kept(0),
+    ].concat()));
+
+    // 0 sends its tail to the actor that the message names, 1 starts a child with it, 2 sends it to that child, and 3 fails after 1.
+    let (own, given) = (int(1), int(2));
+    let send_tail = |types: &[u8]| [&[0x4c, types.len() as u8], types].concat();
+    let begin = [&own[..], &long(5), &given, &all, &[0x4d, 2, 6, 2, I64, ACTOR], &set(0)].concat();
+    let relay = v9((16, 1, 0, 0, 1), &[I64, ACTOR], None, (&[I32], &[I64], [
+        &given[..], &receive(1),
+        &command(0, &[&given[..], &long(0), &all, &send_tail(&[I64]), &set(0)].concat()),
+        &command(1, &begin),
+        &command(2, &[&own[..], &input(0), &all, &send_tail(&[I64]), &set(0)].concat()),
+        &command(3, &[&begin[..], &own, &input(0), &all, &send_tail(&[I64]), &set(0), FAIL].concat()),
+        &get(0), EXTEND,
+    ].concat()));
+    // Keeps the tail it was started with, sends it on, and counts its starts. A message puts its own tail behind it, or fails.
+    let child = v9((12, 1, 16, 7, 3), &[I64],
+        Some((&[I64, ACTOR], 6, (&[I32], &[], [
+            &when(FIRST, &[&all[..], KEEP_TAIL, &input(0), &keep(1)].concat())[..], &kept(0), &long(1), ADD64, &keep(0),
+            &int(0), &receive(1), &int(0), &long(0), &all, &send_tail(&[I64]), &set(0),
+        ].concat()))),
+        (&[I64, I64, I64], &[I64, I64], [
+            &append[..append.len() - count.len()], &command(-1, FAIL), KEPT_TAIL, REPLY_TAIL, &kept(0), &kept(1),
+        ].concat()));
+
+    // Takes 1 MiB, which has to be zero, fills it with the word, and replies with it if it is still there.
+    let half = 1i64 << 19;
+    let same = [&long(0)[..], &long(half), &long(half), COMPARE, &long(0), EQ64].concat();
+    let fill: Vec<u8> = (3..20).flat_map(|n| [&long(1 << n)[..], &long(0), &long(1 << n), COPY].concat()).collect();
+    let bad = [&long(-1)[..], &set(0)].concat();
+    let unless = |test: &[u8]| [test, IF, ELSE, &bad, END].concat();
+    let wide = v9((20, 0, 0, 0, 0), &[I64], None, (&[I64], &[I64], [
+        &input(0)[..], &set(0), &long(2 * half), TAKE, &long(0), EQ64, IF, ELSE, &bad, END,
+        &unless(&same), &unless(&[&long(0)[..], LOAD64, &long(0), EQ64].concat()),
+        &[0x26, 4], &long(0), &input(0), STORE64, &fill, &unless(&same), END,
+        &unless(&[&long(2 * half - 8)[..], LOAD64, &input(0), EQ64].concat()), &get(0),
+    ].concat()));
+    let long_reply = v9((16, 1, 0, 0, 2), &[I64], None, (&[], &[I64], [&input(0)[..], TAKE, &input(0), REPLY_TAIL, USED].concat()));
+    let taker = v9((12, 1, 0, 0, 0), &[I64], None, (&[], &[I64, I64], [&long(8)[..], TAKE, &[0x4a], &input(0), TAKE, USED].concat()));
+    let programs: [&[u8]; 6] = [&store, &relay, &child, &wide, &long_reply, &taker];
+
+    let check = |backend: &str, guest: &[u8], mode: &str| {
+        let text = host_output(guest, "tenant_vm_v9_host.cpp", &[mode.to_string()]);
+        println!("{backend}, {mode}: {text}");
+        assert!(text.starts_with("PASS"), "{backend}, {mode}: {text}");
+    };
+    for (backend, guest) in objects(&programs) { check(backend, &guest, "plain"); }
+    check("cranelift", &atto_assembly_cranelift::compile_with_commit_fault(&programs, 77, false).unwrap(), "fault");
+    check("llvm", &clang().compile_with_commit_fault(&programs, 77, false).unwrap(), "fault");
+
+    // The limit of the tail is part of what a start step takes.
+    for (most, words, good) in [(6, &[I64, ACTOR][..], true), (7, &[I64, ACTOR], false), (6, &[I64, I64], false)] {
+        let given: Vec<u8> = words.iter().flat_map(|ty| if *ty == ACTOR { int(1) } else { long(1) }).collect();
+        let body = [&own[..], &given, &long(0), &long(0), &[0x4d, 0, most, 2], words, EXTEND].concat();
+        let spawner = v9((12, 1, 0, 0, 0), &[], None, (&[], &[I64], body));
+        assert_eq!(atto_assembly_cranelift::compile_tenant_module(&[&child, &spawner]).is_ok(), good, "{most} {words:?}");
+        assert_eq!(clang().compile_tenant_module(&[&child, &spawner]).is_ok(), good, "{most} {words:?}");
+    }
+}

@@ -23,3 +23,11 @@ jobs:
       - run: cargo test --test tenant_vm -- --ignored --nocapture
         env:
           ATTO_LLVM_SOURCE: ${{ github.workspace }}/runtime
+  compile-time:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --test hostile_modules -- --ignored --nocapture --test-threads 1
